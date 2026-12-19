@@ -1,0 +1,374 @@
+# Otomatik çalıştırma betiği — kemal_bey_pilot.ipynb ile aynı kod (IPython %run ile)
+# 1) GPU kontrolü + ComfyUI (sabit sürüm)
+import subprocess, os
+gpu = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], capture_output=True, text=True)
+if gpu.returncode != 0:
+    raise SystemExit("GPU yok. Çalışma zamanı → Çalışma zamanı türünü değiştir → T4 GPU")
+print("GPU:", gpu.stdout.strip())
+COMFY_DIR = "/content/ComfyUI"
+COMFY_COMMIT = "3345662d7ab15b79fad722a618152b8d3d4dc7a7"
+if not os.path.isdir(COMFY_DIR):
+    !git clone -q https://github.com/comfyanonymous/ComfyUI.git {COMFY_DIR}
+!cd {COMFY_DIR} && git fetch -q --depth 1 origin {COMFY_COMMIT} && git checkout -q {COMFY_COMMIT}
+!pip -q install -r {COMFY_DIR}/requirements.txt
+print("ComfyUI hazır:", COMFY_COMMIT[:8])
+
+# 2) Modeller (bir kez; Wan modelleri önceki notebook'tan varsa atlanır)
+import os
+COMFY_DIR = "/content/ComfyUI"
+HF = "https://huggingface.co"
+MODELS = [
+    ("diffusion_models", "flux-2-klein-4b-fp8.safetensors", f"{HF}/black-forest-labs/FLUX.2-klein-4b-fp8/resolve/main/flux-2-klein-4b-fp8.safetensors"),
+    ("text_encoders", "qwen_3_4b.safetensors", f"{HF}/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors"),
+    ("vae", "flux2-vae.safetensors", f"{HF}/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors"),
+    ("diffusion_models", "wan2.2_ti2v_5B_fp16.safetensors", f"{HF}/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors"),
+    ("text_encoders", "umt5_xxl_fp8_e4m3fn_scaled.safetensors", f"{HF}/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+    ("vae", "wan2.2_vae.safetensors", f"{HF}/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/vae/wan2.2_vae.safetensors"),
+]
+!apt-get -qq install -y aria2 > /dev/null
+for folder, name, url in MODELS:
+    dest = f"{COMFY_DIR}/models/{folder}"; path = f"{dest}/{name}"
+    if os.path.exists(path) and os.path.getsize(path) > 50_000_000 and not os.path.exists(path + ".aria2"):
+        print("var:", name); continue
+    !aria2c -q -c -x 16 -s 16 -d {dest} -o {name} "{url}"
+    if not os.path.exists(path) or os.path.getsize(path) < 50_000_000:
+        raise SystemExit(f"İndirilemedi: {name} — {url}")
+    print("indirildi:", name, round(os.path.getsize(path) / 1e9, 2), "GB")
+
+# 3) ComfyUI sunucusu (arayüz dışarı açılmaz). restart_server(): RAM'i boşaltmak için yeniden başlatır.
+import subprocess, time, urllib.request, json, os, signal
+COMFY_DIR = "/content/ComfyUI"
+SERVER = "http://127.0.0.1:8188"
+
+def server_up():
+    try:
+        urllib.request.urlopen(SERVER + "/system_stats", timeout=3); return True
+    except Exception:
+        return False
+
+def start_server():
+    if server_up(): return
+    log = open("/content/comfyui.log", "a")
+    subprocess.Popen(["python", "main.py", "--listen", "127.0.0.1", "--port", "8188", "--preview-method", "none"],
+                     cwd=COMFY_DIR, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(150):
+        if server_up(): return
+        time.sleep(2)
+    print(open("/content/comfyui.log").read()[-3000:])
+    raise SystemExit("ComfyUI başlamadı.")
+
+def restart_server():
+    subprocess.run(["pkill", "-f", "main.py --listen 127.0.0.1 --port 8188"])
+    for _ in range(30):
+        if not server_up(): break
+        time.sleep(1)
+    time.sleep(3)
+    start_server()
+
+start_server()
+print("ComfyUI çalışıyor:", json.load(urllib.request.urlopen(SERVER + "/system_stats"))["devices"][0]["name"])
+
+# 4) Bölüm ayarları — karakterler, stil ve çekim listesi
+from google.colab import drive
+drive.mount("/content/drive")
+OUT = "/content/drive/MyDrive/otonomvideo/kemal_bey"
+for d in ("cards", "keyframes", "motion", "_txt"):
+    os.makedirs(f"{OUT}/{d}", exist_ok=True)
+
+STYLE = ("PlayStation 2 era video game cutscene, early 2000s pre-rendered 3D CGI, smooth slightly low-poly character models, "
+         "glossy plastic-like skin shading, soft baked lighting, warm golden-hour light, cinematic framing, no text, no watermark")
+
+# Özgün karakterler (gerçek kişilere benzemez). Kart bir kez üretilir, sonra tüm sahnelerde referans olur.
+CHARACTERS = {
+    "kemal": {"seed": 101, "desc": (
+        "Kemal Bey, a Turkish car dealer in his mid-40s, slim build, short neatly combed black hair with grey temples, "
+        "thick black mustache, small half-moon reading glasses low on his nose, calm completely deadpan expression, "
+        "crisp white shirt, dark burgundy tie, charcoal grey vest, dark grey trousers, black leather shoes")},
+    "selim": {"seed": 202, "desc": (
+        "Selim, a flashy Turkish young man around 25, tanned skin, spiky black hair with a high fade, thin beard line, "
+        "sunglasses pushed up on his head, shiny bright turquoise tracksuit jacket over a white t-shirt, "
+        "black track pants, chunky white sneakers, holding a smartphone")},
+    "riza": {"seed": 303, "desc": (
+        "Riza Dayi, a chubby Turkish uncle in his early 60s, bushy grey mustache, round face, brown flat cap, "
+        "beige tweed jacket over a light blue shirt, brown trousers, amber worry beads in one hand, smug confident expression")},
+}
+NAMES = {"kemal": "Kemal Bey", "selim": "Selim", "riza": "Riza Dayi"}
+SETTING = ("inside a modern used-car showroom with a glossy white floor, large glass windows showing a golden sunset, "
+           "a shiny red sedan in the middle and a few other cars, potted plants")
+
+# Çekimler: kim var, sahne, altyazı, hareket (Wan ile) gerekip gerekmediği.
+SHOTS = [
+    {"id": "s01", "chars": ["selim", "riza"], "seed": 11, "motion": "they walk forward into the showroom side by side",
+     "scene": "wide shot, Selim and Riza Dayi walking into the showroom side by side, Selim gesturing proudly with one hand",
+     "text": "Abi, en iyi arabanı göster. Para sorun değil."},
+    {"id": "s02", "chars": ["kemal"], "seed": 12, "motion": None,
+     "scene": "close-up of Kemal Bey standing behind a glass sales desk, looking at the camera with a totally deadpan face",
+     "text": "Hıı. Herkes öyle diyor."},
+    {"id": "s03", "chars": ["selim"], "seed": 13, "motion": None,
+     "scene": "medium shot, Selim pointing dismissively at a small grey hatchback car, unimpressed face",
+     "text": "Bu çok sıradan. Bu çok küçük..."},
+    {"id": "s04", "chars": ["selim"], "seed": 14, "motion": "he points excitedly off-screen, eyes widening",
+     "scene": "close-up of Selim with wide excited eyes, pointing off-screen with his arm stretched out",
+     "text": "Dur! Şu kırmızı olan!"},
+    {"id": "s05", "chars": ["kemal"], "seed": 15, "motion": None,
+     "scene": "medium shot, Kemal Bey standing next to the shiny red sedan with one hand resting on its roof, deadpan",
+     "text": "Hıı. Gözün iyiymiş. En iyi arabamız."},
+    {"id": "s06", "chars": ["riza"], "seed": 16, "motion": None,
+     "scene": "medium close-up of Riza Dayi, smug and proud, holding up his amber worry beads",
+     "text": "Bak evladım, ben bu işlerin kurduyum. Kırk yıl galericilik yaptım."},
+    {"id": "s07", "chars": ["kemal"], "seed": 17, "motion": None,
+     "scene": "extreme close-up of Kemal Bey looking over his half-moon glasses, deadpan",
+     "text": "Hıı."},
+    {"id": "s08", "chars": ["riza"], "seed": 18, "motion": None,
+     "scene": "close-up of Riza Dayi leaning forward with narrowed eyes, bargaining look",
+     "text": "Kaç para bu?"},
+    {"id": "s09", "chars": ["kemal"], "seed": 19, "motion": None,
+     "scene": "close-up of Kemal Bey holding a small price card, deadpan",
+     "text": "Hıı. İki milyon."},
+    {"id": "s10", "chars": ["selim"], "seed": 20, "motion": "he gasps in shock, sweat drops on his face, mouth opening",
+     "scene": "close-up of Selim in total shock, sweat drops on his forehead, mouth open",
+     "text": "İki... milyon mu?"},
+    {"id": "s11", "chars": ["riza"], "seed": 21, "motion": "he raises the phone to his ear confidently",
+     "scene": "medium shot of Riza Dayi holding a mobile phone near his ear, confident smile",
+     "text": "Dur. Bir arkadaşı arıyorum, sözü geçer."},
+    {"id": "s12", "chars": ["kemal"], "seed": 22, "motion": None,
+     "scene": "close-up of Kemal Bey looking down at the ringing mobile phone in his own hand, deadpan",
+     "text": "Hıı. Arayan sizsiniz."},
+    {"id": "s13", "chars": ["riza"], "seed": 23, "motion": None,
+     "scene": "close-up of Riza Dayi with a red embarrassed face, awkward smile",
+     "text": "Peki... takas olur mu? Arabam dışarıda."},
+    {"id": "s14", "chars": ["kemal"], "seed": 24, "motion": None,
+     "scene": "medium shot of Kemal Bey looking out of the showroom window, deadpan",
+     "text": "Hıı. O araba zaten bu galeriden çıktı."},
+    {"id": "s15", "chars": ["selim", "riza"], "seed": 25, "motion": None,
+     "scene": "two-shot, Selim turning to Riza Dayi with a suspicious frown, Riza Dayi looking away nervously",
+     "text": "Dayı?! Hani kırk yıl galericiydin?"},
+    {"id": "s16", "chars": ["kemal"], "seed": 26, "motion": None,
+     "scene": "close-up of Kemal Bey, deadpan, one eyebrow slightly raised",
+     "text": "Hıı. Kırk yıl önce. Bu kırmızıyı da bana geçen sene o sattı."},
+    {"id": "s17", "chars": ["riza"], "seed": 27, "motion": None,
+     "scene": "close-up of Riza Dayi with a sheepish hopeful grin",
+     "text": "Hıı... O zaman indirim yaparsın?"},
+    {"id": "s18", "chars": ["kemal"], "seed": 28, "motion": "he slowly pushes his glasses up his nose, deadpan",
+     "scene": "close-up of Kemal Bey, deadpan, adjusting his half-moon glasses with one finger",
+     "text": "Hıı. Yapmam."},
+]
+TITLE, SUBTITLE = "KEMAL BEY", "Bölüm 1: Galerici"
+KF_SIZE = 1024           # sahne kareleri (kare format)
+MOTION_SIZE, MOTION_FRAMES = 640, 49   # Wan: 640x640, 49 kare ≈ 2 sn
+print(f"{len(CHARACTERS)} karakter, {len(SHOTS)} çekim, {sum(1 for s in SHOTS if s['motion'])} hareketli")
+
+# 5) Ortak yardımcılar (ComfyUI API grafikleri)
+import json, time, uuid, shutil, urllib.request, urllib.error
+
+def api(path, payload=None):
+    req = urllib.request.Request(SERVER + path, data=None if payload is None else json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=60))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"ComfyUI {path} {e.code}: {e.read().decode()[:2000]}")
+
+def run_graph(graph, out_node):
+    res = api("/prompt", {"prompt": graph, "client_id": str(uuid.uuid4())})
+    if res.get("node_errors"):
+        raise RuntimeError(json.dumps(res["node_errors"], ensure_ascii=False)[:2000])
+    pid = res["prompt_id"]
+    while True:
+        time.sleep(3)
+        h = api(f"/history/{pid}")
+        if pid not in h: continue
+        st = h[pid].get("status", {})
+        if st.get("status_str") == "error":
+            msgs = [m for m in st.get("messages", []) if m[0] == "execution_error"]
+            raise RuntimeError(json.dumps(msgs, ensure_ascii=False)[:2000])
+        if st.get("completed"):
+            return h[pid]["outputs"][out_node]["images"]
+
+def out_file(img):
+    return os.path.join(COMFY_DIR, "output", img.get("subfolder", ""), img["filename"])
+
+def to_input(path):
+    name = "ref_" + os.path.basename(path)
+    shutil.copy(path, os.path.join(COMFY_DIR, "input", name))
+    return name
+
+def klein_graph(prompt, seed, w, h, refs, prefix):
+    g = {
+        "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": "flux-2-klein-4b-fp8.safetensors", "weight_dtype": "default"}},
+        "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_4b.safetensors", "type": "flux2", "device": "default"}},
+        "vae":  {"class_type": "VAELoader", "inputs": {"vae_name": "flux2-vae.safetensors"}},
+        "pos0": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["clip", 0]}},
+        "neg0": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["pos0", 0]}},
+    }
+    pos, neg = "pos0", "neg0"
+    for i, r in enumerate(refs):
+        g[f"ld{i}"] = {"class_type": "LoadImage", "inputs": {"image": r}}
+        g[f"sc{i}"] = {"class_type": "ImageScaleToTotalPixels", "inputs": {"image": [f"ld{i}", 0], "upscale_method": "lanczos",
+                                                                          "megapixels": 1.0, "resolution_steps": 1}}
+        g[f"en{i}"] = {"class_type": "VAEEncode", "inputs": {"pixels": [f"sc{i}", 0], "vae": ["vae", 0]}}
+        g[f"pr{i}"] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": [pos, 0], "latent": [f"en{i}", 0]}}
+        g[f"nr{i}"] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": [neg, 0], "latent": [f"en{i}", 0]}}
+        pos, neg = f"pr{i}", f"nr{i}"
+    g.update({
+        "lat":   {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "sch":   {"class_type": "Flux2Scheduler", "inputs": {"steps": 4, "width": w, "height": h}},
+        "gd":    {"class_type": "CFGGuider", "inputs": {"model": ["unet", 0], "positive": [pos, 0], "negative": [neg, 0], "cfg": 1.0}},
+        "noise": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "smp":   {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "run":   {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["noise", 0], "guider": ["gd", 0], "sampler": ["smp", 0],
+                                                                    "sigmas": ["sch", 0], "latent_image": ["lat", 0]}},
+        "dec":   {"class_type": "VAEDecode", "inputs": {"samples": ["run", 0], "vae": ["vae", 0]}},
+        "save":  {"class_type": "SaveImage", "inputs": {"images": ["dec", 0], "filename_prefix": prefix}},
+    })
+    return g
+
+WAN_NEG = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，"
+           "多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走")
+
+def wan_i2v_graph(prompt, seed, image_name, size, frames, prefix):
+    return {
+        "37": {"class_type": "UNETLoader", "inputs": {"unet_name": "wan2.2_ti2v_5B_fp16.safetensors", "weight_dtype": "default"}},
+        "38": {"class_type": "CLIPLoader", "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan", "device": "default"}},
+        "39": {"class_type": "VAELoader", "inputs": {"vae_name": "wan2.2_vae.safetensors"}},
+        "6":  {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["38", 0]}},
+        "7":  {"class_type": "CLIPTextEncode", "inputs": {"text": WAN_NEG, "clip": ["38", 0]}},
+        "56": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "55": {"class_type": "Wan22ImageToVideoLatent", "inputs": {"vae": ["39", 0], "width": size, "height": size, "length": frames,
+                                                                   "batch_size": 1, "start_image": ["56", 0]}},
+        "48": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["37", 0], "shift": 8.0}},
+        "3":  {"class_type": "KSampler", "inputs": {"model": ["48", 0], "seed": seed, "steps": 20, "cfg": 5.0, "sampler_name": "uni_pc",
+                                                    "scheduler": "simple", "positive": ["6", 0], "negative": ["7", 0],
+                                                    "latent_image": ["55", 0], "denoise": 1.0}},
+        "8":  {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["39", 0]}},
+        "9":  {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": prefix}},
+    }
+
+def show_grid(paths, cols=6, w=220):
+    from PIL import Image
+    from IPython.display import display
+    ims = [Image.open(p).convert("RGB").resize((w, w)) for p in paths]
+    if not ims: return
+    rows = (len(ims) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * w, rows * w), "white")
+    for i, im in enumerate(ims):
+        sheet.paste(im, ((i % cols) * w, (i // cols) * w))
+    display(sheet)
+print("yardımcılar hazır")
+
+# 6) Karakter kartları (FLUX.2 klein 4B, metinden görsel)
+def card_path(k):
+    return f"{OUT}/cards/{k}_s{CHARACTERS[k]['seed']}.png"
+
+for k, c in CHARACTERS.items():
+    p = card_path(k)
+    if os.path.exists(p):
+        print("✓ var:", os.path.basename(p)); continue
+    t0 = time.time()
+    prompt = (f"{STYLE}. Character reference sheet of one single character: {c['desc']}. "
+              "Full body, standing, front view, arms relaxed, plain light grey studio background, evenly lit, centered.")
+    imgs = run_graph(klein_graph(prompt, c["seed"], 1024, 1024, [], f"kemal/card_{k}"), "save")
+    shutil.copy(out_file(imgs[0]), p)
+    print(f"✓ {k}: {time.time()-t0:.0f} sn")
+show_grid([card_path(k) for k in CHARACTERS], cols=3, w=320)
+
+# 7) Sahne kareleri — karakter kartları referans verilerek (tutarlılık için)
+def kf_path(s):
+    return f"{OUT}/keyframes/{s['id']}_s{s['seed']}.png"
+
+for s in SHOTS:
+    p = kf_path(s)
+    if os.path.exists(p):
+        print("✓ var:", os.path.basename(p)); continue
+    t0 = time.time()
+    refs = [to_input(card_path(k)) for k in s["chars"]]
+    who = "; ".join(f"image {i+1} shows {NAMES[k]}" for i, k in enumerate(s["chars"]))
+    prompt = (f"{who}. Create a new film shot with these exact characters: {s['scene']}. Setting: {SETTING}. "
+              "Keep every character's face, hairstyle, body shape and clothing exactly identical to the reference images. "
+              f"Only the characters listed, no other people in the foreground. {STYLE}.")
+    imgs = run_graph(klein_graph(prompt, s["seed"], KF_SIZE, KF_SIZE, refs, f"kemal/kf_{s['id']}"), "save")
+    shutil.copy(out_file(imgs[0]), p)
+    print(f"✓ {s['id']}: {time.time()-t0:.0f} sn — {s['text']}")
+show_grid([kf_path(s) for s in SHOTS], cols=6, w=220)
+
+# 8) Hareketli çekimler (Wan 2.2 5B, görüntüden videoya) — RAM için sunucu yeniden başlatılır
+import subprocess
+def mo_path(s):
+    return f"{OUT}/motion/{s['id']}_s{s['seed']}_{MOTION_SIZE}_{MOTION_FRAMES}f.mp4"
+
+todo = [s for s in SHOTS if s["motion"] and not os.path.exists(mo_path(s))]
+if todo:
+    restart_server()   # Klein modellerini RAM'den at
+for s in todo:
+    t0 = time.time()
+    name = to_input(kf_path(s))
+    prompt = f"{s['motion']}. {STYLE}. Subtle natural movement, the camera stays still."
+    imgs = run_graph(wan_i2v_graph(prompt, s["seed"], name, MOTION_SIZE, MOTION_FRAMES, f"kemal/mo_{s['id']}"), "9")
+    tmp = f"/content/_mo_{s['id']}"
+    os.makedirs(tmp, exist_ok=True)
+    for i, im in enumerate(imgs):
+        shutil.copy(out_file(im), f"{tmp}/{i:05d}.png")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", "24", "-i", f"{tmp}/%05d.png",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", mo_path(s)], check=True)
+    shutil.rmtree(tmp)
+    print(f"✓ {s['id']} hareket: {(time.time()-t0)/60:.1f} dk")
+print("Hareketli çekimler tamam:", sum(1 for s in SHOTS if s["motion"]))
+
+# 9) Kurgu: kare görüntü + sarı altyazı → 1080x1920 dikey video
+import subprocess, textwrap, json, matplotlib
+FONT = os.path.join(matplotlib.get_data_path(), "fonts/ttf/DejaVuSans-Bold.ttf")
+SQ = 1080
+FINAL = f"{OUT}/kemal_bey_bolum1_galerici.mp4"
+TMP = "/content/_edit"
+os.makedirs(TMP, exist_ok=True)
+
+def shot_dur(text):
+    return round(min(4.2, max(2.0, 1.4 + 0.055 * len(text))), 2)
+
+def tf(name, s):
+    p = f"{OUT}/_txt/{name}.txt"
+    open(p, "w", encoding="utf-8").write(s)
+    return p.replace(":", r"\:")
+
+def sub_filter(text, d):
+    wrapped = "\n".join(textwrap.wrap(text, 30))
+    return (f"drawtext=fontfile='{FONT}':textfile='{tf('sub_' + str(abs(hash(text))), wrapped)}':expansion=none:"
+            f"fontsize=54:fontcolor=#FFE21A:borderw=5:bordercolor=black:line_spacing=10:"
+            f"x=(w-text_w)/2:y=h-text_h-60")
+
+parts = []
+for i, s in enumerate(SHOTS):
+    d = shot_dur(s["text"])
+    seg = f"{TMP}/{i:02d}.mp4"
+    if s["motion"] and os.path.exists(mo_path(s)):
+        src = ["-i", mo_path(s)]
+        vf = f"scale={SQ}:{SQ}:flags=lanczos,fps=30,tpad=stop_mode=clone:stop_duration={d}"
+    else:
+        src = ["-loop", "1", "-i", kf_path(s)]
+        # yavaş yakınlaşma (Ken Burns)
+        frames = int(d * 30)
+        vf = (f"scale={SQ*2}:{SQ*2},zoompan=z='min(1+0.0015*on,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+              f"d={frames}:s={SQ}x{SQ}:fps=30")
+    vf += "," + sub_filter(s["text"], d) + ",format=yuv420p,setsar=1"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *src, "-vf", vf, "-t", str(d), "-r", "30",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-an", seg], check=True)
+    parts.append(seg)
+
+with open(f"{TMP}/list.txt", "w") as f:
+    f.writelines(f"file '{p}'\n" for p in parts)
+body = f"{TMP}/body.mp4"
+subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", f"{TMP}/list.txt",
+                "-c", "copy", body], check=True)
+total = float(json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", body],
+                                        capture_output=True, text=True).stdout)["format"]["duration"])
+title = (f"drawtext=fontfile='{FONT}':textfile='{tf('title', TITLE)}':expansion=none:fontsize=96:fontcolor=white:"
+         f"borderw=6:bordercolor=black:x=(w-text_w)/2:y=230,"
+         f"drawtext=fontfile='{FONT}':textfile='{tf('subtitle', SUBTITLE)}':expansion=none:fontsize=54:fontcolor=#FFE21A:"
+         f"borderw=4:bordercolor=black:x=(w-text_w)/2:y=345")
+subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", body, "-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
+                "-filter_complex", f"[0:v]pad=1080:1920:0:420:color=black,{title}[v]",
+                "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", "-movflags", "+faststart", FINAL], check=True)
+print(f"✓ Final: {FINAL}  ({total:.1f} sn, {len(SHOTS)} çekim)")
+from IPython.display import Video, display
+display(Video(FINAL, embed=True, width=360))
